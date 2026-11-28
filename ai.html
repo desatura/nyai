@@ -784,7 +784,10 @@ function buildProviderPayload(history,ov){
   if(!model)throw new Error('Model belum diisi — buka Pengaturan (⚙).');
   if(p!=='custom'&&!key)throw new Error('API key '+prov.name+' belum diisi — buka Pengaturan (⚙).');
   if(p==='custom'&&!(settings.baseUrl[p]||'').trim())throw new Error('Base URL belum diisi untuk provider Custom.');
-  let msgs=history.filter(m=>m.role==='user'||m.role==='tool'||(m.role==='assistant'&&(m.text||m.tool_calls))).slice(-40);
+  let msgs=history.filter(m=>m.role==='user'||m.role==='tool'||(m.role==='assistant'&&(m.text||m.tool_calls)));
+  const lastUser=[...msgs].reverse().find(m=>m.role==='user');
+  const bigAttach=lastUser&&(lastUser.attachments||[]).some(a=>a.kind==='text'&&(a.text||'').length>8000);
+  msgs=msgs.slice(bigAttach?-4:-40);
   const cutoff=msgs.length-10;
   msgs=msgs.map((m,i)=>(i<cutoff&&m.role==='user'&&m.attachments&&m.attachments.length)?Object.assign({},m,{attachments:m.attachments.map(a=>({kind:a.kind,name:a.name}))}):m);
   msgs=msgs.map(m=>(m.role==='assistant'&&m.final)?Object.assign({},m,{text:m.final}):m);
@@ -853,6 +856,21 @@ function buildProviderPayload(history,ov){
       for(const a of imgs)content.push({type:'image_url',image_url:{url:a.dataUrl}});
       for(const a of pdfs)content.push({type:'file',file:{filename:a.name,file_data:a.dataUrl}});
       body.messages.push({role:'user',content});
+    }
+  }
+  // Cegah HTTP 413 di Groq gratis (limit 8.000 token/menit): prompt + max_tokens dihitung bareng.
+  // Bila prompt sudah besar, max output diturunkan otomatis supaya request muat.
+  if(/groq\.com/.test(base)){
+    const estLen=s=>Math.ceil(String(s==null?'':(typeof s==='string'?s:JSON.stringify(s))).length/4);
+    let promptEst=estLen(sys);
+    for(const m of body.messages)promptEst+=estLen(m.content);
+    if(body.tools)promptEst+=estLen(JSON.stringify(body.tools));
+    const TPM_BUDGET=7500;
+    if(promptEst+maxTok>TPM_BUDGET){
+      const capped=Math.max(512,TPM_BUDGET-promptEst);
+      if(om)body.max_completion_tokens=capped;else body.max_tokens=capped;
+      if(promptEst>TPM_BUDGET)setTimeout(()=>toast('⚠ File/pesan ini saja sudah ~'+promptEst.toLocaleString('id-ID')+' token — melebihi limit Groq gratis 8.000/menit. Bagi file jadi beberapa bagian, atau ganti provider ke 100milionseek.'),0);
+      else setTimeout(()=>toast('⚠ Pesan besar (~'+promptEst.toLocaleString('id-ID')+' token) — max output diturunkan ke '+capped+' supaya muat di limit Groq 8.000/menit.'),0);
     }
   }
   const headers={'content-type':'application/json','authorization':'Bearer '+key};
