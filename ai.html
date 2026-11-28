@@ -726,6 +726,50 @@ window.addEventListener('drop',e=>{
   if(e.dataTransfer.files.length)addFiles(e.dataTransfer.files);
 });
 
+/* ================= harga live (tool get_live_price) ================= */
+// Model AI (Groq/OpenAI-compatible) tidak bisa fetch internet sendiri.
+// Tool ini memberi tahu model cara minta harga live; yang mengeksekusi
+// adalah /api/price di server (api/index.js). Tanpa ini model hanya bisa
+// mengarang harga atau menulis script sebagai pengganti harga.
+const PRICE_TOOLS = [{
+  type: 'function',
+  function: {
+    name: 'get_live_price',
+    description: 'Ambil harga LIVE suatu simbol. Pakai tool ini setiap kali pengguna menanyakan harga saat ini. Simbol: BTC, ETH, atau XAU (emas).',
+    parameters: {
+      type: 'object',
+      properties: { symbol: { type: 'string', description: 'Simbol yang ditanya: BTC, ETH, atau XAU' } },
+      required: ['symbol']
+    }
+  }
+}];
+const PRICE_TOOL_HINT = '\n\nKamu punya tool get_live_price untuk harga live BTC, ETH, dan emas (XAU). Setiap kali pengguna menanyakan harga saat ini, panggil tool itu dulu lalu jawab dengan harga dari tool — jangan menebak, mengarang, atau menulis script sebagai pengganti harga.';
+async function runPriceTool(tc) {
+  let sym = 'BTC';
+  try { sym = (JSON.parse(tc.arguments || '{}').symbol || 'BTC').toUpperCase(); } catch (e) {}
+  const r = await fetch('/api/price?symbol=' + encodeURIComponent(sym));
+  return await r.text();
+}
+function collectToolCalls(j) {
+  const ch = j && j.choices && j.choices[0];
+  const tcs = (ch && ch.message && ch.message.tool_calls) || [];
+  return tcs.filter(tc => tc && tc.function && tc.function.name).map(tc => ({ id: tc.id || ('call_' + Math.random().toString(36).slice(2)), name: tc.function.name, arguments: tc.function.arguments || '{}' }));
+}
+function collectStreamToolCalls(req, j) {
+  const ch = j && j.choices && j.choices[0];
+  const tcs = ch && ch.delta && ch.delta.tool_calls;
+  if (!tcs) return;
+  for (const tc of tcs) {
+    const idx = tc.index || 0;
+    req.toolCalls[idx] = req.toolCalls[idx] || { id: '', name: '', arguments: '' };
+    if (tc.id) req.toolCalls[idx].id = tc.id;
+    if (tc.function) {
+      if (tc.function.name) req.toolCalls[idx].name = tc.function.name;
+      if (tc.function.arguments) req.toolCalls[idx].arguments += tc.function.arguments;
+    }
+  }
+}
+
 /* ================= payload per provider ================= */
 function strip64(d){return d&&d.includes(',')?d.split(',')[1]:d}
 function userFull(m){
@@ -740,7 +784,7 @@ function buildProviderPayload(history,ov){
   if(!model)throw new Error('Model belum diisi — buka Pengaturan (⚙).');
   if(p!=='custom'&&!key)throw new Error('API key '+prov.name+' belum diisi — buka Pengaturan (⚙).');
   if(p==='custom'&&!(settings.baseUrl[p]||'').trim())throw new Error('Base URL belum diisi untuk provider Custom.');
-  let msgs=history.filter(m=>m.role==='user'||(m.role==='assistant'&&m.text)).slice(-40);
+  let msgs=history.filter(m=>m.role==='user'||m.role==='tool'||(m.role==='assistant'&&(m.text||m.tool_calls))).slice(-40);
   const cutoff=msgs.length-10;
   msgs=msgs.map((m,i)=>(i<cutoff&&m.role==='user'&&m.attachments&&m.attachments.length)?Object.assign({},m,{attachments:m.attachments.map(a=>({kind:a.kind,name:a.name}))}):m);
   msgs=msgs.map(m=>(m.role==='assistant'&&m.final)?Object.assign({},m,{text:m.final}):m);
@@ -791,9 +835,12 @@ function buildProviderPayload(history,ov){
   const om=/^(o\d|gpt-5)/.test(model);
   if(!om)body.temperature=temp;
   if(om)body.max_completion_tokens=maxTok;else body.max_tokens=maxTok;
-  if(sys)body.messages.push({role:'system',content:sys});
+  const useTools=!(ov&&ov.noTools);
+  if(useTools){body.tools=PRICE_TOOLS;body.tool_choice='auto'}
+  if(sys)body.messages.push({role:'system',content:sys+(useTools?PRICE_TOOL_HINT:'')});
   for(const m of msgs){
-    if(m.role!=='user'){body.messages.push({role:'assistant',content:m.text});continue}
+    if(m.role==='tool'){body.messages.push({role:'tool',tool_call_id:m.tool_call_id,content:m.content});continue}
+    if(m.role!=='user'){body.messages.push({role:'assistant',content:m.text||'',...(m.tool_calls?{tool_calls:m.tool_calls}:{})});continue}
     const imgs=(m.attachments||[]).filter(a=>a.kind==='image'&&a.dataUrl);
     const allPdfs=(m.attachments||[]).filter(a=>a.kind==='pdf');
     const pdfs=prov.pdf==='file'?allPdfs.filter(a=>a.dataUrl):[];
@@ -836,6 +883,7 @@ function extractFull(p,j){
   return ch&&ch.message?(ch.message.content||''):'';
 }
 async function streamChat(req,onDelta){
+  req.toolCalls=[];
   const res=await fetch(req.url,{method:'POST',headers:req.headers,body:JSON.stringify(req.body),signal:req.signal});
   if(!res.ok){
     let t='';
@@ -845,6 +893,7 @@ async function streamChat(req,onDelta){
   const ct=res.headers.get('content-type')||'';
   if(ct.includes('application/json')&&!ct.includes('event-stream')){
     const j=await res.json();
+    req.toolCalls=collectToolCalls(j);
     const full=extractFull(req.provider,j);
     if(full)onDelta(full);
     return full;
@@ -865,10 +914,12 @@ async function streamChat(req,onDelta){
       if(!data||data==='[DONE]')continue;
       let j;
       try{j=JSON.parse(data)}catch(e){continue}
+      collectStreamToolCalls(req,j);
       const t=extractDelta(req.provider,j);
       if(t){full+=t;onDelta(t)}
     }
   }
+  req.toolCalls=(req.toolCalls||[]).filter(tc=>tc&&tc.name);
   return full;
 }
 
@@ -973,9 +1024,26 @@ async function runAssistant(){
     else if(!paintTimer)paintTimer=setTimeout(paint,90);
   };
   try{
-    const hist=c.messages.filter(m=>!m.pending);
+    let hist=c.messages.filter(m=>!m.pending);
     if(settings.mode==='debate'){await runDebate(hist,am,onDelta)}
-    else{const req=buildProviderPayload(hist);acc=await streamChat(req,onDelta)}
+    else{
+      let req=buildProviderPayload(hist);
+      acc=await streamChat(req,onDelta);
+      let rounds=0;
+      while(req.toolCalls&&req.toolCalls.length&&rounds<3){
+        rounds++;
+        const toolMsgs=[{role:'assistant',content:acc||'',tool_calls:req.toolCalls.map(tc=>({id:tc.id,type:'function',function:{name:tc.name,arguments:tc.arguments}}))}];
+        for(const tc of req.toolCalls){
+          let result;
+          try{result=await runPriceTool(tc)}catch(e){result=JSON.stringify({error:String(e&&e.message||e)})}
+          toolMsgs.push({role:'tool',tool_call_id:tc.id,content:result});
+        }
+        hist.push(...toolMsgs);
+        acc='';
+        req=buildProviderPayload(hist);
+        acc=await streamChat(req,onDelta);
+      }
+    }
     am.text=acc;
   }catch(e){
     if(e&&e.name==='AbortError'){wasAborted=true;am.text=acc?acc+'\n\n*(dihentikan)*':'*(dihentikan)*';toast('Dihentikan')}
@@ -1266,7 +1334,7 @@ async function runDebate(hist,am,onDelta){
       const instr='TUGAS / TOPIK DARI PENGGUNA:\n'+topic+(prev?'\n\nKONTEKS PERCAKAPAN SEBELUMNYA:\n'+prev:'')+'\n\nPESERTA DEBAT: '+names+'\n\nJALANNYA DEBAT SEJAUH INI:\n'+(transcript.length?transcript.join('\n\n'):'(belum ada — kamu yang pertama membuka)')+'\n\nSekarang giliranmu ('+a.name+'), putaran '+r+' dari '+R+'.'+(r===R?' Ini putaran terakhir: tutup dengan posisi akhirmu dan satu rekomendasi yang jelas.':'');
       try{
         const ctx=agentCtx(a);
-        const req=buildProviderPayload([{role:'user',text:instr,attachments:r===1?atts:[]}],{provider:ctx.provider,model:ctx.model,system:sys});
+        const req=buildProviderPayload([{role:'user',text:instr,attachments:r===1?atts:[]}],{provider:ctx.provider,model:ctx.model,system:sys,noTools:true});
         const t=await streamChat(req,onDelta);
         transcript.push('['+a.name+' · putaran '+r+'] '+String(t||'').slice(0,2500));
       }catch(e){
@@ -1281,7 +1349,7 @@ async function runDebate(hist,am,onDelta){
   const jsys='Kamu adalah "'+(j.name||'Hakim')+'", hakim akhir dalam debat multi-AI di Workbench AI. Karaktermu: '+(j.persona||'adil dan teliti')+'.\nTugas: nilai argumen semua peserta secara adil berdasarkan kebenaran, ketelitian, presisi, dan kelayakan — bukan sekadar suara terbanyak. Koreksi kesalahan fakta dari peserta mana pun dan jangan mengarang. Jawab dalam bahasa pengguna dengan format Markdown berikut: **Ringkasan debat**, **Titik sepakat**, **Titik beda & penilaian** (nilai singkat tiap peserta), **KEPUTUSAN AKHIR** (jelas dan bisa ditindaklanjuti), **Tingkat keyakinan** (rendah/sedang/tinggi + alasan), **Langkah berikutnya**. Jika pengguna meminta file atau kode, keluarkan hasil akhirnya secara lengkap.'+(settings.fileMode?FILE_MODE_INSTRUCTION:'');
   const jinstr='TUGAS / TOPIK DARI PENGGUNA:\n'+topic+(prev?'\n\nKONTEKS PERCAKAPAN SEBELUMNYA:\n'+prev:'')+'\n\nTRANSKRIP DEBAT LENGKAP:\n'+transcript.join('\n\n')+'\n\nSekarang beri keputusan akhirmu.';
   const jc=agentCtx(j);
-  const jreq=buildProviderPayload([{role:'user',text:jinstr,attachments:atts}],{provider:jc.provider,model:jc.model,system:jsys});
+  const jreq=buildProviderPayload([{role:'user',text:jinstr,attachments:atts}],{provider:jc.provider,model:jc.model,system:jsys,noTools:true});
   const jt=await streamChat(jreq,onDelta);
   if(jt&&jt.trim())am.final=jt.trim();
 }
